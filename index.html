@@ -1,0 +1,308 @@
+<!doctype html>
+<!--
+  La page d'entrée du Storybook scellé, le gabarit que seal.js remplit : à la place de « sceau »,
+  crypto.js ; dans la CSP, l'empreinte de chaque script et du style. Rien d'un build n'y entre : le
+  sel de la clé est en tête de m.bin, lu sans cache, et la page, que Pages garde en cache, reste la
+  même d'un build à l'autre. Ni script ni police du dehors. La clé reste dans la mémoire de cette
+  page : ni Cache Storage, ni IndexedDB, ni localStorage, ni sessionStorage ; un rechargement la
+  perd et redemande le mot de passe. Le service worker (sw.js) la demande à la page quand il en a
+  besoin, et la page la lui remet en octets, qu'il importe en clé non extractible : WebKit
+  (Safari) perd sans bruit une CryptoKey passée de la page au worker par un MessageChannel.
+-->
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'sha256-Hmb0FMrNoj1QurPzVVjmxC2HnTVZ1E1e5sZWMw5wzwA=' 'sha256-zJM9OpWHSveYpHh6I9m/oHmkk0/0Ggc61Mwvo6UvJ/M='; style-src 'sha256-PXXW1H72NmobQm3fUHM+ay/Aqud2kKsXTAOHOlGBIGs='; connect-src 'self'; worker-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Anima</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font:
+          16px/1.4 system-ui,
+          -apple-system,
+          sans-serif;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      form {
+        display: grid;
+        gap: 8px;
+        width: min(320px, 100% - 48px);
+      }
+      #mot-de-passe {
+        box-sizing: border-box;
+        min-height: 44px;
+        padding: 0 12px;
+        font: inherit;
+      }
+      #alerte {
+        margin: 0;
+        min-height: 1.4em;
+      }
+      iframe {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        border: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <form id="porte">
+      <label for="mot-de-passe">Mot de passe</label>
+      <input
+        id="mot-de-passe"
+        type="password"
+        autocomplete="current-password"
+        enterkeyhint="go"
+        required
+        autofocus
+      />
+      <p id="alerte" role="alert"></p>
+    </form>
+    <script>
+// Le chiffrement du Storybook scellé, le même partout : seal.js le charge dans Node, et il est
+// recopié tel quel dans la page d'entrée et dans le service worker. Web Crypto seul
+// (globalThis.crypto.subtle, Node 24 et navigateurs), sans dépendance. Une clé AES-256-GCM tirée
+// du mot de passe (en NFC) par PBKDF2-SHA-256 ; chaque fichier scellé est son IV de 12 octets, neuf,
+// puis le chiffré et son étiquette ; son chemin est la donnée additionnelle, et un fichier déplacé
+// ne s'ouvre plus. Le manifeste (m.bin) porte en tête le sel de la clé : la page d'entrée, en
+// cache, ne change pas d'un build à l'autre. La clé est tirée en 32 octets, que la page d'entrée
+// remet au worker et qu'il importe en CryptoKey non extractible : WebKit (Safari) perd sans bruit
+// une CryptoKey que la page passe au worker par un MessageChannel.
+(function (root) {
+  'use strict';
+
+  const subtle = root.crypto.subtle;
+  const encoder = new TextEncoder();
+  const IV_BYTES = 12;
+  /** Le sel de la clé, neuf à chaque scellement, en tête de m.bin. */
+  const SALT_BYTES = 16;
+  /** La clé AES-256 en octets, telle que la page d'entrée la remet au worker. */
+  const KEY_BYTES = 32;
+  /** OWASP, 2023, pour PBKDF2-HMAC-SHA-256 : une constante, rien qui se lise d'un fichier. */
+  const ITERATIONS = 600000;
+  /** Le chemin du manifeste, sa donnée additionnelle. */
+  const MANIFEST = 'm.bin';
+  /** Le nom d'un fichier scellé : tant d'octets tirés au hasard, en hexadécimal. */
+  const NAME_BYTES = 16;
+  /** Un fichier scellé, par son chemin dans le site : seal.js n'en écrit pas d'autre, le worker
+   * n'en lit pas d'autre. */
+  const BLOB = new RegExp(`^c/[0-9a-f]{${NAME_BYTES * 2}}\\.bin$`);
+
+  /** L'étiquette ne correspond pas : un autre mot de passe, ou un fichier ouvert sous un autre
+   * chemin. Le message ne dit rien de ce qui a été essayé. */
+  class WrongPasswordError extends Error {
+    constructor() {
+      super('Mot de passe incorrect.');
+      this.name = 'WrongPasswordError';
+    }
+  }
+
+  /** Les octets d'un tampon, de ce monde-ci ou d'un autre (Jest, un contexte de vm). */
+  function bytesOf(buffer) {
+    return ArrayBuffer.isView(buffer)
+      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+      : new Uint8Array(buffer);
+  }
+
+  /** Les 32 octets de la clé AES-256 du mot de passe. Le mot de passe est pris en NFC : un « é »
+   * d'un seul point de code ou d'un « e » et son accent donne la même clé. */
+  async function deriveRawKey(password, salt) {
+    const secret = encoder.encode(password.normalize('NFC'));
+    const material = await subtle.importKey('raw', secret, 'PBKDF2', false, ['deriveBits']);
+    const bits = await subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt: bytesOf(salt), iterations: ITERATIONS },
+      material,
+      KEY_BYTES * 8,
+    );
+    return new Uint8Array(bits);
+  }
+
+  /** La clé AES-GCM de ces octets, qui ne s'extrait pas, pour ses seuls usages (`encrypt` pour
+   * sceller, `decrypt` pour ouvrir). */
+  function importRawKey(rawKey, usages) {
+    return subtle.importKey('raw', bytesOf(rawKey), 'AES-GCM', false, usages);
+  }
+
+  /** Scelle les octets d'un fichier sous son chemin : IV neuf, chiffré, étiquette. */
+  async function seal(key, path, bytes) {
+    const iv = root.crypto.getRandomValues(new Uint8Array(IV_BYTES));
+    const cipher = await subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: encoder.encode(path) },
+      key,
+      bytesOf(bytes),
+    );
+    const out = new Uint8Array(IV_BYTES + cipher.byteLength);
+    out.set(iv);
+    out.set(new Uint8Array(cipher), IV_BYTES);
+    return out;
+  }
+
+  /** Ouvre un fichier scellé sous son chemin ; `WrongPasswordError` si l'étiquette échoue. */
+  async function open(key, path, sealed) {
+    const bytes = bytesOf(sealed);
+    try {
+      const plain = await subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: bytes.subarray(0, IV_BYTES),
+          additionalData: encoder.encode(path),
+        },
+        key,
+        bytes.subarray(IV_BYTES),
+      );
+      return new Uint8Array(plain);
+    } catch (error) {
+      if (error && error.name === 'OperationError') throw new WrongPasswordError();
+      throw error;
+    }
+  }
+
+  /** m.bin : le sel de la clé, puis le manifeste scellé sous son chemin. Le sel ne s'authentifie
+   * pas à part : altéré, il donne une autre clé, et l'étiquette échoue. */
+  async function sealManifest(key, salt, manifest) {
+    const sealed = await seal(key, MANIFEST, encoder.encode(JSON.stringify(manifest)));
+    const out = new Uint8Array(SALT_BYTES + sealed.byteLength);
+    out.set(bytesOf(salt));
+    out.set(sealed, SALT_BYTES);
+    return out;
+  }
+
+  /** Ouvre m.bin au mot de passe : les octets de la clé tirée de son sel, que l'ouverture du
+   * manifeste vérifie, et le manifeste ; `WrongPasswordError` si l'étiquette échoue. */
+  async function openManifest(password, sealed) {
+    const bytes = bytesOf(sealed);
+    const rawKey = await deriveRawKey(password, bytes.subarray(0, SALT_BYTES));
+    const key = await importRawKey(rawKey, ['decrypt']);
+    const plain = await open(key, MANIFEST, bytes.subarray(SALT_BYTES));
+    return { rawKey, manifest: JSON.parse(new TextDecoder().decode(plain)) };
+  }
+
+  /**
+   * Le chemin `sb/...` d'une adresse de la même origine, sous `sb/` de la portée du worker, sans sa
+   * requête ; `null` pour tout le reste : la page d'entrée, le worker, le manifeste, les scellés,
+   * une autre origine ou un autre préfixe, une adresse illisible, et tout segment vide, `.` ou
+   * `..` (encodé compris : le parseur d'adresses résout `..` et `%2e%2e`, pas `..%2F`).
+   */
+  function pathInScope(scope, url) {
+    let base;
+    let target;
+    try {
+      base = new URL(scope);
+      target = new URL(url);
+    } catch {
+      return null;
+    }
+    const prefix = base.pathname.endsWith('/') ? base.pathname : `${base.pathname}/`;
+    if (target.origin !== base.origin || !target.pathname.startsWith(`${prefix}sb/`)) return null;
+    let path;
+    try {
+      path = decodeURIComponent(target.pathname.slice(prefix.length));
+    } catch {
+      return null;
+    }
+    const segments = path.split('/');
+    if (segments.some((segment) => ['', '.', '..'].includes(segment) || segment.includes('\\'))) {
+      return null;
+    }
+    return path;
+  }
+
+  const animaSeal = {
+    ITERATIONS,
+    SALT_BYTES,
+    KEY_BYTES,
+    NAME_BYTES,
+    BLOB,
+    WrongPasswordError,
+    deriveRawKey,
+    importRawKey,
+    seal,
+    open,
+    sealManifest,
+    openManifest,
+    pathInScope,
+  };
+  root.animaSeal = animaSeal;
+  if (typeof module === 'object' && module.exports) module.exports = animaSeal;
+})(globalThis);
+</script>
+    <script>
+      (() => {
+        'use strict';
+        const INCORRECT = 'Mot de passe incorrect.';
+        const { openManifest } = globalThis.animaSeal;
+        const form = document.getElementById('porte');
+        const field = document.getElementById('mot-de-passe');
+        const alert = document.getElementById('alerte');
+        const workers = navigator.serviceWorker;
+        const workerUrl = new URL('sw.js', location.href).href;
+        /** Les octets de la clé et le manifeste, dans la mémoire de cette page seulement. */
+        let held = null;
+
+        // Le worker demande la clé quand il ouvre une page du Storybook ou qu'il vient d'être
+        // relancé : la page répond par le canal qu'il lui tend, à lui seul, les octets de la clé
+        // et le manifeste, jamais une CryptoKey ; null si elle ne la tient pas.
+        if (workers) {
+          workers.addEventListener('message', (event) => {
+            const [port] = event.ports;
+            const fromWorker = event.source && event.source.scriptURL === workerUrl;
+            if (!fromWorker || !port || !event.data || event.data.type !== 'anima-cle') return;
+            port.postMessage(held);
+          });
+          workers.startMessages();
+        }
+        // Sans service worker, ou son inscription refusée, rien ne s'ouvre : la page ne lève rien au
+        // chargement, l'échec se dit en console à l'envoi, et le champ reste. Ces cas n'ont pas de
+        // texte à eux.
+        const ready = workers
+          ? workers.register('sw.js', { scope: './' }).then(() => workers.ready)
+          : Promise.reject(new Error('Pas de service worker ici.'));
+        ready.catch(() => {});
+
+        form.addEventListener('submit', async (event) => {
+          event.preventDefault();
+          if (field.readOnly) return;
+          field.readOnly = true;
+          form.setAttribute('aria-busy', 'true');
+          alert.textContent = '';
+          try {
+            const response = await fetch('m.bin', { cache: 'no-store' });
+            if (!response.ok) throw new Error(`m.bin : ${response.status}`);
+            held = await openManifest(field.value, await response.arrayBuffer());
+            await ready;
+            field.value = '';
+            form.hidden = true;
+            const frame = document.createElement('iframe');
+            frame.title = 'Storybook';
+            frame.addEventListener('load', () => frame.focus(), { once: true });
+            frame.src = 'sb/index.html';
+            document.body.append(frame);
+          } catch (error) {
+            if (error.name !== 'WrongPasswordError') throw error;
+            alert.textContent = INCORRECT;
+          } finally {
+            field.readOnly = false;
+            form.removeAttribute('aria-busy');
+            if (!form.hidden) field.select();
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>
